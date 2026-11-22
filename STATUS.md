@@ -1,6 +1,6 @@
 # Kinsaga - Project Status
 
-**Last Updated:** 2026-08-06 (CODE_REVIEW-2026-08.md plan steps 1–4 complete; v0.5.0)
+**Last Updated:** 2026-11-22 (dependency update for RUSTSEC advisories; v0.5.1)
 
 ## Overview
 

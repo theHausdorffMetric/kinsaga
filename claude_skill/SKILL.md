@@ -11,7 +11,7 @@ metadata:
   # Crate version this reference was last verified against. The
   # `skill_doc_sync` integration test fails if this drifts from
   # Cargo.toml — bump it here when cutting a new kinsaga version.
-  documents-version: "0.5.0"
+  documents-version: "0.5.1"
 ---
 
 # kinsaga — family chronicle CLI (persons × timestamped facts)
