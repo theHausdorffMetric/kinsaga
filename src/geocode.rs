@@ -696,11 +696,7 @@ pub fn fuzzy_match(a: &str, b: &str) -> bool {
     }
 
     // One contains the other as a whole word (e.g. "Paris" in "Paris, France")
-    if contains_word(&a_norm, &b_norm) || contains_word(&b_norm, &a_norm) {
-        return true;
-    }
-
-    false
+    contains_word(&a_norm, &b_norm) || contains_word(&b_norm, &a_norm)
 }
 
 #[cfg(test)]
