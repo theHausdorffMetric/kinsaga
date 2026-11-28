@@ -215,7 +215,7 @@ mkdir -p ~/.claude/skills/kinsaga && cp ~/dev/kinsaga/claude_skill/SKILL.md ~/.c
 - **Edition:** Rust 2024 (MSRV 1.98 — tracks latest stable)
 - **CI:** none hosted (builds.sr.ht retired 2026-09-13 with the move to GitHub); local gate before pushing: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo audit`
 - **License:** GPL-3.0-or-later
-- **Author:** Daniel Probst <daniel@probst.dev>
+- **Author:** Daniel Probst <dan@probst.dev>
 - **Repository:** https://github.com/theHausdorffMetric/kinsaga
 
 ## Dependencies
