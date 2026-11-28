@@ -666,7 +666,7 @@ fn country_code_of(s: &str) -> Option<&'static str> {
 
 /// Check if two strings match (case-insensitive, with some normalization).
 /// Also handles ISO 3166-1 country codes and country name variants in any
-/// language covered by [`NATIVE_ALIASES`].
+/// language covered by the built-in table of native country names.
 pub fn fuzzy_match(a: &str, b: &str) -> bool {
     let normalize = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim().to_string();
 
