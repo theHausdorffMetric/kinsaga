@@ -1,6 +1,6 @@
 # Kinsaga - Project Status
 
-**Last Updated:** 2026-11-22 (dependency update for RUSTSEC advisories; v0.5.1)
+**Last Updated:** 2026-12-07 (jiff 1.1, ureq 3.6 with aws-lc-rs TLS, uuid 1.29; v0.5.2)
 
 ## Overview
 
