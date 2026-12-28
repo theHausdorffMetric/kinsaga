@@ -419,26 +419,34 @@ fn detect_shared_fact_drift(chronicle: &Chronicle, result: &mut ValidationResult
                 }
                 // Leftovers with different texts are (probably) perspective
                 // phrasing and stay silent — unless the categories disagree,
-                // which perspective phrasing wouldn't change
-                for (fa, fb) in unmatched_a.iter().zip(side_b.iter()) {
-                    if fa.category != fb.category {
-                        result.warnings.push(ValidationIssue {
-                            person_id: pa.id.clone(),
-                            fact_id: Some(fa.id.clone()),
-                            message: format!(
-                                "Shared facts '{}' ({}) and '{}' ('{}', {}) on {} differ in category ('{}' vs '{}')",
-                                truncate_text(&fa.text, 30),
-                                fa.id,
-                                truncate_text(&fb.text, 30),
-                                pb.id,
-                                fb.id,
-                                fa.date,
-                                fa.category,
-                                fb.category
-                            ),
-                            issue_type: IssueType::DivergedSharedFact,
-                        });
+                // which perspective phrasing wouldn't change. Cancel matching
+                // categories first so multiple perspective-phrased events on
+                // the same date listed in different order don't cross-pair.
+                let mut remaining_a: Vec<&Fact> = Vec::new();
+                for fa in unmatched_a {
+                    if let Some(pos) = side_b.iter().position(|fb| fb.category == fa.category) {
+                        side_b.remove(pos);
+                    } else {
+                        remaining_a.push(fa);
                     }
+                }
+                for (fa, fb) in remaining_a.iter().zip(side_b.iter()) {
+                    result.warnings.push(ValidationIssue {
+                        person_id: pa.id.clone(),
+                        fact_id: Some(fa.id.clone()),
+                        message: format!(
+                            "Shared facts '{}' ({}) and '{}' ('{}', {}) on {} differ in category ('{}' vs '{}')",
+                            truncate_text(&fa.text, 30),
+                            fa.id,
+                            truncate_text(&fb.text, 30),
+                            pb.id,
+                            fb.id,
+                            fa.date,
+                            fa.category,
+                            fb.category
+                        ),
+                        issue_type: IssueType::DivergedSharedFact,
+                    });
                 }
             }
         }
@@ -854,6 +862,63 @@ mod tests {
             .unwrap();
         }
 
+        assert!(validate_chronicle(&chronicle).is_valid());
+    }
+
+    #[test]
+    fn test_validate_reordered_perspective_phrased_events_same_date_stay_clean() {
+        let mut chronicle = Chronicle::new("1.0");
+        chronicle.categories.push(Category::new("family", "Family"));
+        chronicle.categories.push(Category::new("travel", "Travel"));
+
+        // Alice lists travel then family in 2020; Bob lists family then travel
+        let mut alice = Person::new("alice", "Alice");
+        alice.facts.push(
+            Fact::new(
+                "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "2020",
+                "travel",
+                "Hiked with Bob",
+            )
+            .with_persons(vec!["bob".to_string()]),
+        );
+        alice.facts.push(
+            Fact::new(
+                "b1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "2020",
+                "family",
+                "Visited Bob's parents",
+            )
+            .with_persons(vec!["bob".to_string()]),
+        );
+        chronicle.persons.push(alice);
+
+        let mut bob = Person::new("bob", "Bob");
+        bob.facts.push(
+            Fact::new(
+                "c1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "2020",
+                "family",
+                "Visited my parents with Alice",
+            )
+            .with_persons(vec!["alice".to_string()]),
+        );
+        bob.facts.push(
+            Fact::new(
+                "d1b2c3d4-e5f6-7890-abcd-ef1234567890",
+                "2020",
+                "travel",
+                "Hiked with Alice",
+            )
+            .with_persons(vec!["alice".to_string()]),
+        );
+        chronicle.persons.push(bob);
+
+        assert!(validate_chronicle(&chronicle).is_valid());
+
+        // Dropping Bob's travel fact still leaves his family fact paired with
+        // Alice's family fact (no spurious travel-vs-family category warning)
+        chronicle.persons[1].facts.pop();
         assert!(validate_chronicle(&chronicle).is_valid());
     }
 

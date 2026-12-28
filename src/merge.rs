@@ -304,35 +304,56 @@ pub fn merge_chronicles(
                 stats.persons_merged += 1;
             }
         } else {
-            // New person - add entirely
+            // New person - add with duplicate filtering (consistent with
+            // existing-person merges) and UUID collision handling
             let mut new_person = source_person.clone();
+            let mut seen_facts: HashSet<(String, String, String)> = HashSet::new();
+            let mut facts_to_add: Vec<Fact> = Vec::new();
+            let mut facts_skipped = 0;
 
-            // Handle UUIDs
-            if options.regenerate_uuids {
-                for fact in &mut new_person.facts {
-                    let new_uuid = Uuid::new_v4().to_string();
-                    existing_uuids.insert(new_uuid.clone());
-                    fact.id = new_uuid;
+            for source_fact in &source_person.facts {
+                let fact_key = (
+                    source_fact.date.clone(),
+                    source_fact.category.clone(),
+                    source_fact.text.clone(),
+                );
+
+                if matches!(options.duplicates, DuplicateStrategy::Skip)
+                    && seen_facts.contains(&fact_key)
+                {
+                    facts_skipped += 1;
+                    stats.facts_skipped += 1;
+                    continue;
                 }
-            } else {
-                // Check for UUID collisions and fix them
-                for fact in &mut new_person.facts {
-                    if existing_uuids.contains(&fact.id) {
-                        let new_uuid = Uuid::new_v4().to_string();
-                        existing_uuids.insert(new_uuid.clone());
-                        fact.id = new_uuid;
+
+                let new_uuid =
+                    if options.regenerate_uuids || existing_uuids.contains(&source_fact.id) {
+                        let uuid = Uuid::new_v4().to_string();
+                        existing_uuids.insert(uuid.clone());
+                        uuid
                     } else {
-                        existing_uuids.insert(fact.id.clone());
-                    }
-                }
+                        existing_uuids.insert(source_fact.id.clone());
+                        source_fact.id.clone()
+                    };
+
+                let mut new_fact = source_fact.clone();
+                new_fact.id = new_uuid;
+                facts_to_add.push(new_fact);
+                seen_facts.insert(fact_key);
             }
 
-            let fact_count = new_person.facts.len();
+            let fact_count = facts_to_add.len();
+            new_person.facts = facts_to_add;
+            let details = if facts_skipped > 0 {
+                format!("{} facts, {} skipped", fact_count, facts_skipped)
+            } else {
+                format!("{} facts", fact_count)
+            };
             events.push(MergeEvent {
                 event_type: MergeEventType::Added,
                 item_type: MergeItemType::Person,
                 id: source_person.id.clone(),
-                details: Some(format!("{} facts", fact_count)),
+                details: Some(details),
             });
 
             target_person_ids.insert(source_person.id.clone());
@@ -539,6 +560,42 @@ mod tests {
         };
         let result = merge_chronicles(target, &source, &options).unwrap();
         assert_eq!(result.chronicle.persons[0].facts.len(), 2);
+    }
+
+    #[test]
+    fn test_merge_new_person_internal_duplicate_facts_skipped() {
+        // Same duplicate-skip guarantee must hold when the person does not yet
+        // exist in the target chronicle
+        let target = Chronicle::new("1.0");
+
+        let mut source = Chronicle::new("1.0");
+        source.categories.push(Category::new("family", "Family"));
+        let mut carol = Person::new("carol", "Carol");
+        carol
+            .facts
+            .push(Fact::new("uuid-1", "2020-01-01", "family", "Same event"));
+        carol
+            .facts
+            .push(Fact::new("uuid-2", "2020-01-01", "family", "Same event"));
+        source.persons.push(carol);
+
+        let result = merge_chronicles(target, &source, &MergeOptions::default()).unwrap();
+        assert_eq!(result.chronicle.persons.len(), 1);
+        assert_eq!(result.chronicle.persons[0].facts.len(), 1);
+        assert_eq!(result.stats.persons_added, 1);
+        assert_eq!(result.stats.facts_added, 1);
+        assert_eq!(result.stats.facts_skipped, 1);
+
+        // Under DuplicateStrategy::Add both facts are kept
+        let target = Chronicle::new("1.0");
+        let options = MergeOptions {
+            duplicates: DuplicateStrategy::Add,
+            ..Default::default()
+        };
+        let result = merge_chronicles(target, &source, &options).unwrap();
+        assert_eq!(result.chronicle.persons[0].facts.len(), 2);
+        assert_eq!(result.stats.facts_added, 2);
+        assert_eq!(result.stats.facts_skipped, 0);
     }
 
     #[test]

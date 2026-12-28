@@ -32,6 +32,8 @@ pub struct GeocodedPlace {
     pub display_name: String,
     /// Country name
     pub country: Option<String>,
+    /// ISO 3166-1 alpha-2 country code (uppercase, e.g. "CH", "JP")
+    pub country_code: Option<String>,
     /// City/town/village
     pub city: Option<String>,
     /// State/province/region
@@ -60,6 +62,7 @@ struct NominatimReverseResponse {
 #[derive(Debug, Deserialize)]
 struct NominatimAddress {
     country: Option<String>,
+    country_code: Option<String>,
     city: Option<String>,
     town: Option<String>,
     village: Option<String>,
@@ -179,6 +182,14 @@ impl NominatimClient {
     }
 }
 
+/// Extract the normalized ISO 3166-1 alpha-2 country code from Nominatim's address.
+fn extract_country_code(address: Option<&NominatimAddress>) -> Option<String> {
+    address
+        .and_then(|a| a.country_code.as_deref())
+        .map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| !c.is_empty())
+}
+
 /// Extract the city from the address fields Nominatim may use.
 fn extract_city(address: Option<&NominatimAddress>) -> Option<String> {
     address.and_then(|a| {
@@ -221,6 +232,7 @@ fn parse_reverse_response(body: &str) -> Result<GeocodedPlace, GeocodeError> {
     Ok(GeocodedPlace {
         city: extract_city(parsed.address.as_ref()),
         country: parsed.address.as_ref().and_then(|a| a.country.clone()),
+        country_code: extract_country_code(parsed.address.as_ref()),
         state: parsed.address.as_ref().and_then(|a| a.state.clone()),
         display_name,
         lat,
@@ -262,6 +274,7 @@ fn parse_search_response(body: &str) -> Result<Vec<GeocodedPlace>, GeocodeError>
             Some(GeocodedPlace {
                 city: extract_city(r.address.as_ref()),
                 country: r.address.as_ref().and_then(|a| a.country.clone()),
+                country_code: extract_country_code(r.address.as_ref()),
                 state: r.address.as_ref().and_then(|a| a.state.clone()),
                 display_name: r.display_name,
                 lat,
@@ -363,22 +376,41 @@ pub fn count_facts_without_coordinates(chronicle: &Chronicle) -> usize {
 
 /// Compare a stored location against a geocoded place.
 /// Returns `(country_matches, place_matches)`.
+///
+/// Country matching prefers Nominatim's canonical ISO 3166-1 alpha-2
+/// `country_code` (covering all 249 countries regardless of local script),
+/// falling back to [`fuzzy_match`] on the country name. Place matching uses
+/// text normalization and word-boundary containment only — never country-code
+/// resolution, so two different cities in the same country (e.g. "Kyoto, Japan"
+/// vs "Tokyo, Japan") cannot falsely match through their shared country.
 fn evaluate_location_match(location: &Location, place: &GeocodedPlace) -> (bool, Option<bool>) {
-    let country_matches = place
-        .country
-        .as_ref()
-        .is_some_and(|c| fuzzy_match(c, &location.country));
+    let country_matches = if let Some(ref cc) = place.country_code {
+        if let Some(stored_cc) = country_code_of(&location.country) {
+            cc.eq_ignore_ascii_case(stored_cc)
+        } else {
+            place
+                .country
+                .as_ref()
+                .is_some_and(|c| fuzzy_match(c, &location.country))
+                || cc.eq_ignore_ascii_case(location.country.trim())
+        }
+    } else {
+        place
+            .country
+            .as_ref()
+            .is_some_and(|c| fuzzy_match(c, &location.country))
+    };
 
     let place_matches = location.place.as_ref().map(|stored_place| {
         place
             .city
             .as_ref()
-            .is_some_and(|c| fuzzy_match(c, stored_place))
+            .is_some_and(|c| text_fuzzy_match(c, stored_place))
             || place
                 .state
                 .as_ref()
-                .is_some_and(|s| fuzzy_match(s, stored_place))
-            || fuzzy_match(&place.display_name, stored_place)
+                .is_some_and(|s| text_fuzzy_match(s, stored_place))
+            || text_fuzzy_match(&place.display_name, stored_place)
     });
 
     (country_matches, place_matches)
@@ -497,22 +529,67 @@ pub fn suggest_coordinates(
 
 /// Apply the top candidate of each suggestion to the chronicle.
 ///
-/// Returns the number of facts updated.
+/// Matches each suggestion to a single fact without coordinates, preferring an
+/// exact contextual match (person name, fact ID, and search query) so empty or
+/// duplicate fact IDs cannot collide or overwrite coordinates filled by an
+/// earlier suggestion. Returns the number of facts updated.
 pub fn apply_suggestions(chronicle: &mut Chronicle, suggestions: &[GpsSuggestion]) -> usize {
     let mut applied = 0;
     for suggestion in suggestions {
         let Some(top) = suggestion.candidates.first() else {
             continue;
         };
-        for person in &mut chronicle.persons {
+
+        let mut matched = false;
+        'exact: for person in &mut chronicle.persons {
+            if person.name != suggestion.person_name {
+                continue;
+            }
             for fact in &mut person.facts {
                 if fact.id == suggestion.fact_id
                     && let Some(ref mut location) = fact.location
+                    && location.coordinates.is_none()
+                    && suggestion_query(&location.country, location.place.as_deref())
+                        == suggestion.query
                 {
                     location.coordinates = Some(Coordinates::new(top.lat, top.lon));
                     applied += 1;
+                    matched = true;
+                    break 'exact;
                 }
             }
+        }
+
+        if matched || suggestion.fact_id.is_empty() {
+            continue;
+        }
+
+        // Fallback for callers that construct GpsSuggestion manually with a
+        // unique non-empty fact_id and a custom person_name/query.
+        let mut match_pos: Option<(usize, usize)> = None;
+        let mut ambiguous = false;
+        for (pi, person) in chronicle.persons.iter().enumerate() {
+            for (fi, fact) in person.facts.iter().enumerate() {
+                if fact.id == suggestion.fact_id {
+                    if match_pos.is_some() {
+                        ambiguous = true;
+                        break;
+                    }
+                    match_pos = Some((pi, fi));
+                }
+            }
+            if ambiguous {
+                break;
+            }
+        }
+
+        if !ambiguous
+            && let Some((pi, fi)) = match_pos
+            && let Some(ref mut location) = chronicle.persons[pi].facts[fi].location
+            && location.coordinates.is_none()
+        {
+            location.coordinates = Some(Coordinates::new(top.lat, top.lon));
+            applied += 1;
         }
     }
     applied
@@ -542,7 +619,11 @@ const NATIVE_ALIASES: &[(&str, &[&str])] = &[
     ("NZ", &["new zealand"]),
     ("JP", &["japan", "日本", "nippon", "nihon"]),
     ("CN", &["china", "中国", "zhongguo"]),
-    ("KR", &["south korea", "korea", "대한민국", "한국"]),
+    ("KP", &["north korea", "조선민주주의인민공화국", "북한"]),
+    (
+        "KR",
+        &["south korea", "republic of korea", "대한민국", "한국"],
+    ),
     ("IN", &["india"]),
     ("BR", &["brazil", "brasil"]),
     ("MX", &["mexico", "méxico"]),
@@ -605,11 +686,21 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// Strip trailing ISO 3166-1 parenthetical or comma qualifiers from an official
+/// country name (e.g. `"Bolivia (Plurinational State of)"` → `"bolivia"`,
+/// `"Tanzania, United Republic of"` → `"tanzania"`).
+fn iso_base_name(official: &str) -> String {
+    let before_paren = official.split('(').next().unwrap_or(official);
+    let before_comma = before_paren.split(',').next().unwrap_or(before_paren);
+    before_comma.trim().to_lowercase()
+}
+
 /// Resolve a string that *is* a country designation — an alpha-2/alpha-3
-/// code, an alias, or an official ISO name, exactly — to its alpha-2 code.
+/// code, an alias, an official ISO name, or an unambiguous qualifier-stripped
+/// ISO base name — to its alpha-2 code.
 ///
-/// Compound strings (a Nominatim display name like "Mettmenalp, Glarus,
-/// Schweiz") deliberately do not resolve here; see [`country_code_of`].
+/// Compound strings (e.g. `"Tokyo, Japan"` or `"Schweiz/Suisse/Svizzera/Svizra"`)
+/// do not resolve here; see [`country_code_of`].
 fn country_code_exact(s: &str) -> Option<&'static str> {
     let trimmed = s.trim();
     if trimmed.len() == 2
@@ -629,70 +720,86 @@ fn country_code_exact(s: &str) -> Option<&'static str> {
             return Some(code);
         }
     }
-    rust_iso3166::ALL
+    if let Some(c) = rust_iso3166::ALL
         .iter()
         .find(|c| c.name.to_lowercase() == lower)
-        .map(|c| c.alpha2)
+    {
+        return Some(c.alpha2);
+    }
+
+    // Match qualifier-stripped ISO base names (e.g. "Bolivia" for
+    // "Bolivia (Plurinational State of)") only when unique across all ISO
+    // entries — ambiguous bases like "korea" or "virgin islands" are skipped.
+    let mut base_match: Option<&'static str> = None;
+    for c in rust_iso3166::ALL {
+        if iso_base_name(c.name) == lower {
+            if base_match.is_some() {
+                return None;
+            }
+            base_match = Some(c.alpha2);
+        }
+    }
+    base_match
 }
 
-/// Resolve a country string to its ISO 3166-1 alpha-2 code, leniently.
+/// Resolve a country string to its ISO 3166-1 alpha-2 code.
 ///
-/// Everything [`country_code_exact`] accepts, plus word-boundary
-/// containment in either direction: "United States" ⊂ "United States of
-/// America", "Bolivia" ⊂ "Bolivia (Plurinational State of)", "Schweiz"
-/// inside "Schweiz/Suisse/Svizzera/Svizra". Exact official-name matches
-/// win before containment, so "Sudan" can't land on "South Sudan".
+/// Accepts everything [`country_code_exact`] accepts, plus Nominatim's
+/// slash-separated multilingual country strings (e.g.
+/// `"Schweiz/Suisse/Svizzera/Svizra"`, `"België / Belgique / Belgien"`).
+/// Comma-separated place strings like `"Tokyo, Japan"` intentionally return
+/// `None` so place names never collapse to their country code.
 fn country_code_of(s: &str) -> Option<&'static str> {
     if let Some(code) = country_code_exact(s) {
         return Some(code);
     }
-    let lower = s.trim().to_lowercase();
-    for c in rust_iso3166::ALL {
-        let official = c.name.to_lowercase();
-        if contains_word(&official, &lower) || contains_word(&lower, &official) {
-            return Some(c.alpha2);
-        }
-    }
-    for (code, names) in NATIVE_ALIASES {
-        if names
-            .iter()
-            .any(|n| contains_word(&lower, n) || contains_word(n, &lower))
-        {
-            return Some(code);
+    if s.contains('/') {
+        for part in s.split('/') {
+            if let Some(code) = country_code_exact(part) {
+                return Some(code);
+            }
         }
     }
     None
+}
+
+/// Normalize a place or country string for text comparison.
+fn normalize_text(s: &str) -> String {
+    s.to_lowercase().replace(['-', '_'], " ").trim().to_string()
+}
+
+/// Pure text fuzzy match (case-insensitive, `-`/`_` normalized to space,
+/// whole-word containment). Used for place matching without country-code lookup.
+fn text_fuzzy_match(a: &str, b: &str) -> bool {
+    let a_norm = normalize_text(a);
+    let b_norm = normalize_text(b);
+
+    if a_norm == b_norm {
+        return true;
+    }
+
+    contains_word(&a_norm, &b_norm) || contains_word(&b_norm, &a_norm)
 }
 
 /// Check if two strings match (case-insensitive, with some normalization).
 /// Also handles ISO 3166-1 country codes and country name variants in any
 /// language covered by the built-in table of native country names.
 pub fn fuzzy_match(a: &str, b: &str) -> bool {
-    let normalize = |s: &str| s.to_lowercase().replace(['-', '_'], " ").trim().to_string();
-
-    let a_norm = normalize(a);
-    let b_norm = normalize(b);
+    let a_norm = normalize_text(a);
+    let b_norm = normalize_text(b);
 
     // Exact match after normalization
     if a_norm == b_norm {
         return true;
     }
 
-    // Both sides are unambiguous country designations: the codes decide —
+    // Both sides are country designations (including slash-separated
+    // multilingual Nominatim country strings): the ISO codes decide —
     // equal is a match, different is a definitive non-match ("Sudan" vs
-    // "South Sudan" must not fall through to substring containment).
-    if let (Some(ca), Some(cb)) = (country_code_exact(a), country_code_exact(b)) {
+    // "South Sudan", "North Korea" vs "South Korea", "CH" vs "China" must
+    // not fall through to substring containment).
+    if let (Some(ca), Some(cb)) = (country_code_of(a), country_code_of(b)) {
         return ca == cb;
-    }
-
-    // Lenient country resolution for compound strings (display names):
-    // both sides resolving to the same alpha-2 code is a match. Runs
-    // before the containment shortcut so short codes never
-    // substring-match unrelated names ("CH" in "China").
-    if let (Some(ca), Some(cb)) = (country_code_of(a), country_code_of(b))
-        && ca == cb
-    {
-        return true;
     }
 
     // One contains the other as a whole word (e.g. "Paris" in "Paris, France")
@@ -776,6 +883,17 @@ mod tests {
         assert!(!fuzzy_match("UA", "United Arab Emirates"));
         assert!(!fuzzy_match("Niger", "Nigeria"));
         assert!(!fuzzy_match("Sudan", "South Sudan"));
+        assert!(!fuzzy_match("North Korea", "South Korea"));
+        assert!(!fuzzy_match("KP", "KR"));
+        // Different cities in the same country must not match via shared country
+        assert!(!fuzzy_match("Tokyo, Japan", "Kyoto, Japan"));
+        assert!(!fuzzy_match("Berlin, Germany", "Munich, Germany"));
+        // Generic words must not resolve to multi-word ISO country names
+        assert_eq!(country_code_of("Central"), None);
+        assert_eq!(country_code_of("of"), None);
+        assert_eq!(country_code_of("Tokyo, Japan"), None);
+        assert!(!fuzzy_match("Central", "CF"));
+        assert!(!fuzzy_match("of", "BO"));
     }
 
     #[test]
@@ -814,10 +932,11 @@ mod tests {
         let body = r#"{
             "display_name": "Mettmenalp, Schwändi, Glarus, Schweiz",
             "lat": "46.960566", "lon": "9.099201",
-            "address": {"country": "Schweiz", "village": "Schwändi", "state": "Glarus"}
+            "address": {"country": "Schweiz", "country_code": "ch", "village": "Schwändi", "state": "Glarus"}
         }"#;
         let place = parse_reverse_response(body).unwrap();
         assert_eq!(place.country.as_deref(), Some("Schweiz"));
+        assert_eq!(place.country_code.as_deref(), Some("CH"));
         assert_eq!(
             place.city.as_deref(),
             Some("Schwändi"),
@@ -913,6 +1032,7 @@ mod tests {
         GeocodedPlace {
             display_name: display.to_string(),
             country: country.map(String::from),
+            country_code: None,
             city: city.map(String::from),
             state: None,
             lat: 47.0,
@@ -947,6 +1067,20 @@ mod tests {
         let loc = Location::new("France");
         let place = geocoded("somewhere", None, None);
         assert_eq!(evaluate_location_match(&loc, &place), (false, None));
+
+        // Nominatim country_code matches countries whose local script is not in
+        // NATIVE_ALIASES (e.g. Bulgaria / България)
+        let loc = Location::new("Bulgaria").with_place("Sofia");
+        let mut place = geocoded("София, България", Some("България"), Some("Sofia"));
+        place.country_code = Some("BG".to_string());
+        assert_eq!(evaluate_location_match(&loc, &place), (true, Some(true)));
+
+        // Different city in the same country must report a place mismatch even
+        // when stored_place includes the country name
+        let loc = Location::new("Japan").with_place("Kyoto, Japan");
+        let mut place = geocoded("Tokyo, Japan", Some("Japan"), Some("Tokyo"));
+        place.country_code = Some("JP".to_string());
+        assert_eq!(evaluate_location_match(&loc, &place), (true, Some(false)));
     }
 
     #[test]
@@ -1000,5 +1134,65 @@ mod tests {
         assert_eq!(coords.lon, 9.0);
         // Facts without location or with existing coordinates untouched
         assert!(chronicle.persons[0].facts[2].location.is_none());
+    }
+
+    #[test]
+    fn test_apply_suggestions_does_not_collide_on_empty_or_duplicate_uuids() {
+        use crate::{Category, Fact, Location, Person};
+
+        let mut chronicle = Chronicle::new("1.0");
+        chronicle.categories.push(Category::new("travel", "Travel"));
+        let mut alice = Person::new("alice", "Alice");
+        alice.facts.push(
+            Fact::new("", "2020", "travel", "Paris trip")
+                .with_location(Location::new("France").with_place("Paris")),
+        );
+        alice.facts.push(
+            Fact::new("", "2021", "travel", "Tokyo trip")
+                .with_location(Location::new("Japan").with_place("Tokyo")),
+        );
+        chronicle.persons.push(alice);
+
+        let mut paris = geocoded("Paris, France", Some("France"), Some("Paris"));
+        paris.lat = 48.8566;
+        paris.lon = 2.3522;
+        let mut tokyo = geocoded("Tokyo, Japan", Some("Japan"), Some("Tokyo"));
+        tokyo.lat = 35.6762;
+        tokyo.lon = 139.6503;
+
+        let suggestions = vec![
+            GpsSuggestion {
+                fact_id: String::new(),
+                person_name: "Alice".to_string(),
+                query: "Paris, France".to_string(),
+                candidates: vec![paris],
+            },
+            GpsSuggestion {
+                fact_id: String::new(),
+                person_name: "Alice".to_string(),
+                query: "Tokyo, Japan".to_string(),
+                candidates: vec![tokyo],
+            },
+        ];
+
+        let applied = apply_suggestions(&mut chronicle, &suggestions);
+        assert_eq!(applied, 2);
+
+        let c0 = chronicle.persons[0].facts[0]
+            .location
+            .as_ref()
+            .unwrap()
+            .coordinates
+            .as_ref()
+            .unwrap();
+        let c1 = chronicle.persons[0].facts[1]
+            .location
+            .as_ref()
+            .unwrap()
+            .coordinates
+            .as_ref()
+            .unwrap();
+        assert!((c0.lat - 48.8566).abs() < 1e-6);
+        assert!((c1.lat - 35.6762).abs() < 1e-6);
     }
 }
