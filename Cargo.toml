@@ -10,7 +10,7 @@ repository = "https://github.com/theHausdorffMetric/kinsaga"
 keywords = ["family", "chronicle", "genealogy", "timeline", "history"]
 categories = ["command-line-utilities", "data-structures"]
 readme = "README.md"
-include = ["src/**", "tests/*.rs", "!tests/skill_doc_sync.rs", "/examples/sample-chronicle.json", "/schema.json", "/README.md", "/LICENSE"]
+include = ["src/**", "tests/*.rs", "!tests/skill_doc_sync.rs", "/examples/sample-chronicle.json", "/schema.json", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [features]
 default = ["cli", "fs", "geocode"]

@@ -1,6 +1,6 @@
 # Kinsaga - Project Status
 
-**Last Updated:** 2026-12-07 (jiff 1.1, ureq 3.6 with aws-lc-rs TLS, uuid 1.29; v0.5.2)
+**Last Updated:** 2026-12-28 (2026-12 architecture/code review P1–P4 on `fix/review-p1`: Nominatim `country_code`, place/country split, `LocationUpdate::Patch`, schema parity, `cli`/`fs`/`geocode` Cargo features)
 
 ## Overview
 
@@ -146,11 +146,15 @@ The library is designed for reuse by different UI implementations (CLI, web, GUI
 | Invalid ID pattern | Warning | Person/category ID doesn't match `^[a-z][a-z0-9_-]*$` |
 | Implausible date | Warning | Well-formed date whose day doesn't exist in that month (e.g. `2023-02-31`) |
 | Empty name/label | Warning | Person name or category label is empty (also rejected by `add-person`) |
+| Empty text | Warning | Fact description text is empty (also rejected by `add-fact` / `edit-fact`) |
+| Invalid color | Warning | Category hex color doesn't match `#RRGGBB` |
+| With self-reference | Warning | Fact references its own person in `with` |
+| Duplicate person ref | Warning | Fact lists the same person ID more than once in `with` |
 | Unknown version | Warning | Chronicle `version` is not `"1.0"` |
 | Diverged shared fact | Warning | Propagated copies (reciprocal `with`, same date, same text) differ in category or location — one side was edited. Not compared: attachments (each side keeps its own photos) and text wording (perspective-phrased pairs like "Married Bob"/"Married Alice" are legitimate; only a category disagreement flags those) |
 
 ### Tests
-- 142 unit tests + 23 CLI integration tests + 2 skill-doc-sync tests + 1 doc test (all passing)
+- 150 unit tests + 26 CLI integration tests + 2 skill-doc-sync tests + 1 doc test (all passing; 126 core unit + 1 doc test under `--no-default-features`)
 - Test coverage across all library modules; integration tests cover exit
   codes, stream separation, and mutation roundtrips (`tests/cli.rs`)
 - Test data uses fictional names (Alice Smith, Bob Johnson, Springfield, Shelbyville)
@@ -162,9 +166,14 @@ The library is designed for reuse by different UI implementations (CLI, web, GUI
 
 ```
 kinsaga/
-├── Cargo.toml              # Single crate with lib + bin
+├── Cargo.toml              # Single crate with lib + bin (`cli`, `fs`, `geocode` features)
+├── CHANGELOG.md            # Keep a Changelog history
 ├── STATUS.md               # This file
 ├── CODE_REVIEW.md          # 2026-07 review findings + implementation log
+├── CODE_REVIEW-2026-08.md  # 2026-08 review findings + implementation log
+├── CODE_REVIEW-2026-12.md  # 2026-12 review findings + implementation log
+├── justfile                # Local gate (`just check` = CI)
+├── .github/workflows/ci.yml # GitHub Actions CI (fmt, clippy, test, doc, package, msrv, audit)
 ├── schema.json             # JSON Schema for chronicle files (embedded in CLI)
 ├── claude_skill/
 │   └── SKILL.md            # Claude Code skill for the CLI (see below)
@@ -178,14 +187,14 @@ kinsaga/
     ├── main.rs             # CLI application (thin wrapper over library)
     ├── model.rs            # Data structures (Chronicle, Person, Fact, etc.)
     ├── date.rs             # Date parsing (ChronicleDate, cmp_date_strings)
-    ├── io.rs               # JSON I/O (load, atomic save)
+    ├── io.rs               # JSON I/O (from_json/to_json, atomic load/save under `fs`)
     ├── filter.rs           # Search/filter logic (FactFilter, search)
     ├── validate.rs         # Validation (validate_chronicle, correct_uuids)
     ├── merge.rs            # Merge operations (merge_chronicles)
     ├── facts.rs            # Fact operations (add_fact, edit_fact, remove_fact)
     ├── persons.rs          # Person operations (add_person, remove_person)
     ├── format.rs           # Display formatting (format_location, escape_csv)
-    └── geocode.rs          # Nominatim geocoding (validate_gps, suggest_coordinates)
+    └── geocode.rs          # Nominatim geocoding (under `geocode` feature)
 ```
 
 ## Claude Code skill
@@ -213,33 +222,37 @@ mkdir -p ~/.claude/skills/kinsaga && \
 
 ## Configuration
 
-- **Edition:** Rust 2024 (MSRV 1.98 — tracks latest stable)
-- **CI:** none hosted (builds.sr.ht retired 2026-09-13 with the move to GitHub); local gate before pushing: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo audit`
+- **Edition:** Rust 2024 (MSRV 1.98)
+- **CI:** GitHub Actions (`.github/workflows/ci.yml` — push, PR, and weekly Monday run: `fmt`, `clippy` default + `--no-default-features`, `test` default + `--no-default-features`, `doc -D warnings`, `package --locked`, `msrv`, `cargo audit --deny warnings`); local equivalent: `just check`
 - **License:** GPL-3.0-or-later
 - **Author:** Daniel Probst <dan@probst.dev>
 - **Repository:** https://github.com/theHausdorffMetric/kinsaga
 
-## Dependencies
+## Features & Dependencies
+
+Default features: `default = ["cli", "fs", "geocode"]`. Library / WASM consumers can disable default features (`default-features = false`) for the pure-Rust core (no `clap`, `tempfile`, `ureq`, or `aws-lc-sys`).
 
 ```toml
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-uuid = { version = "1.23", features = ["v4"] }
-clap = { version = "4.6", features = ["derive", "env"] }
-dotenvy = "0.15"
-colored = "3.1"
-anyhow = "1.0"
-jiff = "0.2"
-url = { version = "2.5", features = ["serde"] }
+uuid = { version = "1.29", features = ["v4"] }
+jiff = "1.1"
+url = "2.5"
 regex = "1.13"
-tempfile = "3.27"
-ureq = "3.3"
-rust_iso3166 = "0.2"
+
+# Optional (`fs`, `geocode`, `cli` — all enabled by default)
+tempfile = { version = "3.27", optional = true }
+ureq = { version = "3.6", optional = true }
+rust_iso3166 = { version = "0.2", optional = true }
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
+dotenvy = { version = "0.15", optional = true }
+colored = { version = "3.1", optional = true }
+anyhow = { version = "1.0", optional = true }
 
 [dev-dependencies]
-assert_cmd = "2.0"
+assert_cmd = "2.2"
 predicates = "3.1"
 ```
 
@@ -450,7 +463,7 @@ echo "KINSAGA_INPUT=examples/sample-chronicle.json" > .env
 | Date format | ISO 8601 + `?` suffix for uncertainty |
 | Fact IDs | UUID |
 | Shared facts | Duplicate per person + optional `with` field. The copies are unlinked after creation: `edit-fact`/`remove-fact` touch one copy only, so `validate` detects diverged copies (drift warning on category/location differences; text wording and attachments are free per side — perspective phrasing and per-person photos are legitimate). An explicit shared-group ID is the eventual schema-level link, to ride along with the next schema version bump |
-| Validation | Rust structs (no separate JSON Schema file) |
+| Validation | Rust structs + `validate_chronicle` + embedded `schema.json` (`kinsaga schema`) |
 | Categories | User-defined in JSON |
 | Storage | Local JSON file |
 | Editing | `add-fact` command or text editor for manual edits |
