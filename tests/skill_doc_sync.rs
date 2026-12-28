@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 //! Doc-sync guard: keeps `claude_skill/SKILL.md` honest against the real CLI.
 //!
 //! The skill lives in this repo, so it should never drift from the binary it

@@ -12,25 +12,38 @@ categories = ["command-line-utilities", "data-structures"]
 readme = "README.md"
 include = ["src/**", "tests/*.rs", "!tests/skill_doc_sync.rs", "/examples/sample-chronicle.json", "/schema.json", "/README.md", "/LICENSE"]
 
+[features]
+default = ["cli", "fs", "geocode"]
+cli = ["dep:clap", "dep:dotenvy", "dep:colored", "dep:anyhow", "fs", "geocode"]
+fs = ["dep:tempfile"]
+geocode = ["dep:ureq", "dep:rust_iso3166"]
+
 [[bin]]
 name = "kinsaga"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
 uuid = { version = "1.29", features = ["v4"] }
-clap = { version = "4.6", features = ["derive", "env"] }
-dotenvy = "0.15"
-colored = "3.1"
-anyhow = "1.0"
 jiff = "1.1"
-url = { version = "2.5", features = ["serde"] }
+url = "2.5"
 regex = "1.13"
-tempfile = "3.27"
-ureq = "3.6"
-rust_iso3166 = "0.2"
+
+# Optional: filesystem I/O (feature "fs")
+tempfile = { version = "3.27", optional = true }
+
+# Optional: Nominatim geocoding (feature "geocode")
+ureq = { version = "3.6", optional = true }
+rust_iso3166 = { version = "0.2", optional = true }
+
+# Optional: CLI binary (feature "cli")
+clap = { version = "4.6", features = ["derive", "env"], optional = true }
+dotenvy = { version = "0.15", optional = true }
+colored = { version = "3.1", optional = true }
+anyhow = { version = "1.0", optional = true }
 
 [dev-dependencies]
 assert_cmd = "2.2"

@@ -1,3 +1,4 @@
+#![cfg(feature = "cli")]
 //! CLI integration tests.
 //!
 //! These exercise the compiled binary end-to-end: exit codes, the
@@ -489,4 +490,145 @@ fn missing_input_shows_helpful_error() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("No chronicle file specified"));
+}
+
+#[test]
+fn timeline_filters_shared_csv_and_md() {
+    // --include-shared surfaces bob's fact referencing alice or vice versa
+    // alice has "Mountain retreat with friends" with bob; bob does not own it
+    kinsaga()
+        .args(["-i", SAMPLE, "timeline", "bob", "--include-shared"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Mountain retreat with friends"))
+        .stdout(predicate::str::contains("Alice Smith"));
+
+    // Year range and category filter
+    let output = kinsaga()
+        .args([
+            "-i", SAMPLE, "timeline", "alice", "-c", "travel", "--from", "2020", "--to", "2025",
+            "-f", "csv",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let csv = String::from_utf8(output.stdout).unwrap();
+    assert!(csv.starts_with("date,category,text,with,shared_from,location,attachments"));
+    assert!(csv.contains("Mountain retreat with friends"));
+    assert!(!csv.contains("Trip to Japan"));
+
+    // Markdown output
+    kinsaga()
+        .args(["-i", SAMPLE, "timeline", "alice", "-f", "md"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("## Alice Smith - Timeline"))
+        .stdout(predicate::str::contains(
+            "| Date | Category | Event | With | Location | Attachments | Shared From |",
+        ));
+}
+
+#[test]
+fn edit_fact_partial_location_with_dry_run_and_missing_uuid() {
+    let tmp = temp_copy_of_sample();
+    let japan_uuid = "a7b8c9d0-e1f2-3456-0123-567890123456";
+
+    // Missing UUID with --place must report FactNotFound, not missing --country
+    kinsaga()
+        .arg("-i")
+        .arg(tmp.path())
+        .args(["edit-fact", "nonexistent-uuid", "--place", "Lyon"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not found"));
+
+    // Dry-run does not modify the file
+    let before = fs::read_to_string(tmp.path()).unwrap();
+    kinsaga()
+        .arg("-i")
+        .arg(tmp.path())
+        .args(["edit-fact", japan_uuid, "--place", "Kyoto", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Dry run"));
+    assert_eq!(fs::read_to_string(tmp.path()).unwrap(), before);
+
+    // Partial location patch preserves existing country and coordinates; --clear-with drops 'with'
+    kinsaga()
+        .arg("-i")
+        .arg(tmp.path())
+        .args(["edit-fact", japan_uuid, "--place", "Kyoto", "--clear-with"])
+        .assert()
+        .success();
+
+    let chronicle = kinsaga::load(tmp.path()).unwrap();
+    let fact = chronicle
+        .find_person("alice")
+        .unwrap()
+        .facts
+        .iter()
+        .find(|f| f.id == japan_uuid)
+        .unwrap();
+    let loc = fact.location.as_ref().unwrap();
+    assert_eq!(loc.country, "Japan");
+    assert_eq!(loc.place.as_deref(), Some("Kyoto"));
+    assert!(loc.coordinates.is_some());
+    assert!(fact.with.is_none());
+}
+
+#[test]
+fn merge_writes_new_person_dedups_and_handles_conflicts() {
+    let target = temp_copy_of_sample();
+    let source = write_temp(
+        r#"{
+        "version": "1.0",
+        "categories": [
+            { "id": "family", "label": "Family Updated" },
+            { "id": "work", "label": "Work" }
+        ],
+        "persons": [{
+            "id": "carol",
+            "name": "Carol White",
+            "facts": [
+                { "id": "11111111-1111-4111-8111-111111111111", "date": "2023", "category": "work", "text": "Joined lab" },
+                { "id": "22222222-2222-4222-8222-222222222222", "date": "2023", "category": "work", "text": "Joined lab" }
+            ]
+        }]
+    }"#,
+    );
+
+    // Conflict strategy fail rejects differing category label without modifying target
+    kinsaga()
+        .arg("-i")
+        .arg(target.path())
+        .arg("merge")
+        .arg(source.path())
+        .args(["--on-conflict", "fail"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Category conflict"));
+
+    // Overwrite succeeds, adds carol with internal duplicate skipped
+    kinsaga()
+        .arg("-i")
+        .arg(target.path())
+        .arg("merge")
+        .arg(source.path())
+        .args(["--on-conflict", "overwrite"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    let merged = kinsaga::load(target.path()).unwrap();
+    assert_eq!(
+        merged.find_category("family").unwrap().label,
+        "Family Updated"
+    );
+    assert!(merged.find_category("work").is_some());
+    let carol = merged.find_person("carol").unwrap();
+    assert_eq!(
+        carol.facts.len(),
+        1,
+        "duplicate fact within new person skipped"
+    );
 }

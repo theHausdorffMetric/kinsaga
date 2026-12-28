@@ -6,13 +6,14 @@ use colored::Colorize;
 use kinsaga::{
     AddFactOptions, AttachmentUpdate, Chronicle, ChronicleDate,
     ConflictStrategy as LibConflictStrategy, DuplicateStrategy as LibDuplicateStrategy,
-    EditFactOptions, Fact, FactFilter, IssueType, LocationUpdate, MergeOptions, WithUpdate,
-    add_fact, build_attachments, build_location, collect_timeline_facts, correct_uuids, edit_fact,
+    EditFactOptions, Fact, FactFilter, LocationUpdate, MergeOptions, WithUpdate, add_fact,
+    build_attachments, build_location, collect_timeline_facts, correct_uuids, edit_fact,
     escape_csv, escape_md, format_attachment, format_attachment_markdown, format_date_display,
-    format_location, load, merge_chronicles, parse_hex_color, save, search, validate_chronicle,
+    format_location, load, merge_chronicles, parse_hex_color, save, search, stamp_last_updated,
+    to_json, validate_chronicle,
 };
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Output format for commands
 #[derive(Clone, Default, ValueEnum)]
@@ -505,7 +506,7 @@ fn print_md_table(headers: &[&str], rows: &[Vec<String>]) {
     }
 }
 
-fn cmd_list(file: &PathBuf, format: &OutputFormat) -> Result<()> {
+fn cmd_list(file: &Path, format: &OutputFormat) -> Result<()> {
     let chronicle = load(file).context("Failed to load chronicle")?;
 
     match format {
@@ -564,7 +565,7 @@ struct PersonSummaryJson {
 }
 
 fn cmd_timeline(
-    file: &PathBuf,
+    file: &Path,
     person_id: &str,
     format: &OutputFormat,
     category: Option<String>,
@@ -608,7 +609,7 @@ fn cmd_timeline(
         OutputFormat::Text => {
             // Print header
             println!("{} - Timeline", person.name.bold());
-            println!("{}", "=".repeat(person.name.len() + 11));
+            println!("{}", "=".repeat(person.name.chars().count() + 11));
             if include_shared {
                 println!("{}", "(including shared facts)".dimmed());
             }
@@ -786,7 +787,7 @@ struct TimelineFactJson {
     shared_from: Option<String>,
 }
 
-fn cmd_search(file: &PathBuf, query: &str, format: &OutputFormat, use_regex: bool) -> Result<()> {
+fn cmd_search(file: &Path, query: &str, format: &OutputFormat, use_regex: bool) -> Result<()> {
     let chronicle = load(file).context("Failed to load chronicle")?;
 
     let filter = if use_regex {
@@ -834,12 +835,11 @@ fn cmd_search(file: &PathBuf, query: &str, format: &OutputFormat, use_regex: boo
 
                 // Show attachments if present
                 for attachment in &result.fact.attachments {
-                    let att_display = if let Some(ref title) = attachment.title {
-                        format!("{} ({})", title, attachment.url)
-                    } else {
-                        attachment.url.to_string()
-                    };
-                    println!("  {} {}", "📎".dimmed(), att_display.dimmed());
+                    println!(
+                        "  {} {}",
+                        "📎".dimmed(),
+                        format_attachment(attachment).dimmed()
+                    );
                 }
             }
         }
@@ -944,7 +944,7 @@ struct SearchResultJson {
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_validate(
-    file: &PathBuf,
+    file: &Path,
     correct: bool,
     in_place: bool,
     gps: bool,
@@ -991,12 +991,7 @@ fn cmd_validate(
             eprintln!();
             eprintln!("{}", "Warnings:".yellow());
             for issue in &result.warnings {
-                // Show issue type indicator
-                let indicator = match issue.issue_type {
-                    IssueType::DuplicateUuid => "✗".red(),
-                    _ => "!".yellow(),
-                };
-                eprintln!("  {} {}", indicator, issue.message);
+                eprintln!("  {} {}", "!".yellow(), issue.message);
             }
         }
     }
@@ -1260,9 +1255,12 @@ fn cmd_validate(
             }
         } else {
             // Always emit the full JSON so `validate --correct > out.json`
-            // yields a complete, valid file even when nothing needed fixing
-            let json = serde_json::to_string_pretty(&chronicle)
-                .context("Failed to serialize chronicle")?;
+            // yields a complete, valid file even when nothing needed fixing.
+            // Stamp last_updated when modified so stdout matches --in-place.
+            if modified {
+                stamp_last_updated(&mut chronicle);
+            }
+            let json = to_json(&chronicle).context("Failed to serialize chronicle")?;
             println!("{}", json);
         }
     }
@@ -1293,7 +1291,7 @@ fn cmd_validate(
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_add_fact(
-    file: &PathBuf,
+    file: &Path,
     person_id: &str,
     date: &str,
     category_id: &str,
@@ -1380,7 +1378,7 @@ fn cmd_add_fact(
 
 #[allow(clippy::too_many_arguments)]
 fn cmd_edit_fact(
-    file: &PathBuf,
+    file: &Path,
     uuid: &str,
     date: Option<String>,
     category: Option<String>,
@@ -1420,6 +1418,18 @@ fn cmd_edit_fact(
         Some(WithUpdate::Clear)
     } else {
         with.map(WithUpdate::Replace)
+    };
+
+    let removing_attachments = remove_attachments.is_some();
+    let before_att_count = if removing_attachments {
+        chronicle
+            .persons
+            .iter()
+            .flat_map(|p| p.facts.iter())
+            .find(|f| f.id == uuid)
+            .map(|f| f.attachments.len())
+    } else {
+        None
     };
 
     // Build attachment update (clap rejects conflicting flag combinations)
@@ -1464,6 +1474,13 @@ fn cmd_edit_fact(
         .find(|f| f.id == uuid)
         .unwrap();
 
+    if before_att_count == Some(updated_fact.attachments.len()) {
+        eprintln!(
+            "{}",
+            "Warning: --remove-attach matched no attachments on this fact".yellow()
+        );
+    }
+
     let category_label = chronicle
         .find_category(&updated_fact.category)
         .map(|c| c.label.clone())
@@ -1501,8 +1518,8 @@ fn cmd_edit_fact(
 }
 
 fn cmd_merge(
-    target_file: &PathBuf,
-    source_file: &PathBuf,
+    target_file: &Path,
+    source_file: &Path,
     dry_run: bool,
     on_conflict: ConflictStrategy,
     duplicates: DuplicateStrategy,
@@ -1547,7 +1564,7 @@ fn cmd_merge(
         .iter()
         .filter(|e| matches!(e.item_type, MergeItemType::Category))
         .collect();
-    if cat_events.is_empty() && result.stats.categories_identical == 0 {
+    if cat_events.is_empty() {
         eprintln!("  (no changes)");
     } else {
         for event in cat_events {
@@ -1561,12 +1578,6 @@ fn cmd_merge(
                 }
                 MergeEventType::Merged => {}
             }
-        }
-        if result.stats.categories_added == 0
-            && result.stats.categories_skipped == 0
-            && result.stats.categories_overwritten == 0
-        {
-            eprintln!("  (no changes)");
         }
     }
     eprintln!();
@@ -1641,7 +1652,7 @@ fn cmd_merge(
     Ok(())
 }
 
-fn cmd_add_person(file: &PathBuf, id: &str, name: &str, dry_run: bool) -> Result<()> {
+fn cmd_add_person(file: &Path, id: &str, name: &str, dry_run: bool) -> Result<()> {
     let mut chronicle = load(file).context("Failed to load chronicle")?;
     kinsaga::add_person(&mut chronicle, id, name)?;
 
@@ -1656,7 +1667,7 @@ fn cmd_add_person(file: &PathBuf, id: &str, name: &str, dry_run: bool) -> Result
     Ok(())
 }
 
-fn cmd_remove_person(file: &PathBuf, id: &str, force: bool, dry_run: bool) -> Result<()> {
+fn cmd_remove_person(file: &Path, id: &str, force: bool, dry_run: bool) -> Result<()> {
     let mut chronicle = load(file).context("Failed to load chronicle")?;
     let result = kinsaga::remove_person(&mut chronicle, id, force)?;
 
@@ -1678,7 +1689,7 @@ fn cmd_remove_person(file: &PathBuf, id: &str, force: bool, dry_run: bool) -> Re
     Ok(())
 }
 
-fn cmd_remove_fact(file: &PathBuf, uuid: &str, dry_run: bool) -> Result<()> {
+fn cmd_remove_fact(file: &Path, uuid: &str, dry_run: bool) -> Result<()> {
     let mut chronicle = load(file).context("Failed to load chronicle")?;
     let result = kinsaga::remove_fact(&mut chronicle, uuid)?;
 

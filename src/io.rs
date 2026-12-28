@@ -2,8 +2,11 @@
 
 use crate::Chronicle;
 use jiff::Timestamp;
+#[cfg(feature = "fs")]
 use std::fs;
+#[cfg(feature = "fs")]
 use std::io::Write;
+#[cfg(feature = "fs")]
 use std::path::Path;
 use thiserror::Error;
 
@@ -20,7 +23,13 @@ pub enum IoError {
     ParseError(#[from] serde_json::Error),
 }
 
+/// Set `chronicle.last_updated` to the current UTC timestamp (RFC 3339 seconds).
+pub fn stamp_last_updated(chronicle: &mut Chronicle) {
+    chronicle.last_updated = Some(Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+}
+
 /// Load a chronicle from a JSON file.
+#[cfg(feature = "fs")]
 pub fn load<P: AsRef<Path>>(path: P) -> Result<Chronicle, IoError> {
     let content = fs::read_to_string(path)?;
     let chronicle = serde_json::from_str(&content)?;
@@ -33,10 +42,11 @@ pub fn load<P: AsRef<Path>>(path: P) -> Result<Chronicle, IoError> {
 /// The write is atomic: content goes to a temp file in the target's
 /// directory, which is then renamed over the target, so a crash mid-write
 /// can never leave a truncated or corrupt chronicle behind.
+#[cfg(feature = "fs")]
 pub fn save<P: AsRef<Path>>(path: P, chronicle: &Chronicle) -> Result<(), IoError> {
     let path = path.as_ref();
     let mut chronicle = chronicle.clone();
-    chronicle.last_updated = Some(Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string());
+    stamp_last_updated(&mut chronicle);
     let mut json = serde_json::to_string_pretty(&chronicle)?;
     json.push('\n');
 
@@ -74,7 +84,9 @@ pub fn to_json(chronicle: &Chronicle) -> Result<String, IoError> {
 mod tests {
     use super::*;
     use crate::{Category, Fact, Person};
+    #[cfg(feature = "fs")]
     use std::io::Write;
+    #[cfg(feature = "fs")]
     use tempfile::NamedTempFile;
 
     fn sample_chronicle() -> Chronicle {
@@ -100,6 +112,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_save_and_load() {
         let chronicle = sample_chronicle();
 
@@ -118,6 +131,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_save_leaves_no_temp_files_behind() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chronicle.json");
@@ -128,6 +142,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_save_appends_trailing_newline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chronicle.json");
@@ -138,12 +153,14 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_save_to_missing_directory_fails() {
         let result = save("/nonexistent/dir/file.json", &sample_chronicle());
         assert!(matches!(result, Err(IoError::WriteError(_))));
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_load_invalid_json() {
         let mut file = NamedTempFile::new().unwrap();
         writeln!(file, "not valid json").unwrap();
@@ -153,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "fs")]
     fn test_load_missing_file() {
         let result = load("/nonexistent/path/file.json");
         assert!(result.is_err());

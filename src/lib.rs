@@ -37,6 +37,7 @@ pub mod date;
 pub mod facts;
 pub mod filter;
 pub mod format;
+#[cfg(feature = "geocode")]
 pub mod geocode;
 pub mod io;
 pub mod merge;
@@ -55,12 +56,15 @@ pub use format::{
     escape_csv, escape_md, format_attachment, format_attachment_markdown, format_date_display,
     format_location, parse_hex_color, truncate_text,
 };
+#[cfg(feature = "geocode")]
 pub use geocode::{
     GeocodeError, GeocodedPlace, GpsCheckOutcome, GpsSuggestOutcome, GpsSuggestion,
     GpsValidationResult, NominatimClient, apply_suggestions, count_facts_with_coordinates,
     count_facts_without_coordinates, fuzzy_match, suggest_coordinates, validate_gps,
 };
-pub use io::{IoError, from_json, load, save, to_json};
+pub use io::{IoError, from_json, stamp_last_updated, to_json};
+#[cfg(feature = "fs")]
+pub use io::{load, save};
 pub use merge::{
     ConflictStrategy, DuplicateStrategy, MergeError, MergeEvent, MergeEventType, MergeItemType,
     MergeOptions, MergeResult, MergeStats, merge_chronicles,
