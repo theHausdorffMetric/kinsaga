@@ -1,6 +1,6 @@
 //! Validation logic for chronicles.
 
-use crate::format::truncate_text;
+use crate::format::{parse_hex_color, truncate_text};
 use crate::{Chronicle, ChronicleDate};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -36,6 +36,10 @@ pub enum IssueType {
     InvalidId,
     ImplausibleDate,
     EmptyName,
+    EmptyText,
+    InvalidColor,
+    WithSelfReference,
+    DuplicatePersonRef,
     UnknownVersion,
     DivergedSharedFact,
 }
@@ -133,6 +137,19 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
                 issue_type: IssueType::EmptyName,
             });
         }
+        if let Some(ref color) = category.color
+            && parse_hex_color(color).is_none()
+        {
+            result.warnings.push(ValidationIssue {
+                person_id: String::new(),
+                fact_id: None,
+                message: format!(
+                    "Category '{}' has invalid hex color '{}' (expected #RRGGBB)",
+                    category.id, color
+                ),
+                issue_type: IssueType::InvalidColor,
+            });
+        }
     }
 
     // Build person ID set for reference checking; duplicate person IDs are
@@ -170,7 +187,7 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
 
     for person in &chronicle.persons {
         for fact in &person.facts {
-            // UUID validation
+            // UUID validation (standard hyphenated UUID, matching schema.json)
             if fact.id.is_empty() {
                 result.warnings.push(ValidationIssue {
                     person_id: person.id.clone(),
@@ -181,7 +198,7 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
                 result
                     .needs_correction
                     .push((person.id.clone(), fact.id.clone()));
-            } else if Uuid::parse_str(&fact.id).is_err() {
+            } else if !is_valid_uuid(&fact.id) {
                 result.warnings.push(ValidationIssue {
                     person_id: person.id.clone(),
                     fact_id: Some(fact.id.clone()),
@@ -211,6 +228,16 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
                     .push((person.id.clone(), fact.id.clone()));
             } else {
                 seen_uuids.insert(fact.id.clone());
+            }
+
+            // Text validation
+            if fact.text.trim().is_empty() {
+                result.warnings.push(ValidationIssue {
+                    person_id: person.id.clone(),
+                    fact_id: Some(fact.id.clone()),
+                    message: format!("Fact '{}' has empty description text", fact.id),
+                    issue_type: IssueType::EmptyText,
+                });
             }
 
             // Category validation
@@ -254,7 +281,30 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
 
             // 'with' references validation
             if let Some(ref with) = fact.with {
+                let mut seen_with: HashSet<&str> = HashSet::new();
                 for person_ref in with {
+                    if person_ref == &person.id {
+                        result.warnings.push(ValidationIssue {
+                            person_id: person.id.clone(),
+                            fact_id: Some(fact.id.clone()),
+                            message: format!(
+                                "Fact '{}' references its own person '{}' in 'with'",
+                                fact.id, person_ref
+                            ),
+                            issue_type: IssueType::WithSelfReference,
+                        });
+                    }
+                    if !seen_with.insert(person_ref.as_str()) {
+                        result.warnings.push(ValidationIssue {
+                            person_id: person.id.clone(),
+                            fact_id: Some(fact.id.clone()),
+                            message: format!(
+                                "Fact '{}' lists '{}' more than once in 'with'",
+                                fact.id, person_ref
+                            ),
+                            issue_type: IssueType::DuplicatePersonRef,
+                        });
+                    }
                     if !person_ids.contains(person_ref.as_str()) {
                         result.warnings.push(ValidationIssue {
                             person_id: person.id.clone(),
@@ -345,7 +395,6 @@ pub fn validate_chronicle(chronicle: &Chronicle) -> ValidationResult {
 /// pair differing in *category* still warns, since perspective phrasing
 /// keeps the category.
 fn detect_shared_fact_drift(chronicle: &Chronicle, result: &mut ValidationResult) {
-    use crate::format::truncate_text;
     use crate::model::Fact;
 
     let mut processed: HashSet<(usize, usize, &str)> = HashSet::new();
@@ -466,9 +515,9 @@ pub fn correct_uuids(mut chronicle: Chronicle, corrections: &[(String, String)])
             let flagged = corrections
                 .iter()
                 .any(|(pid, fid)| pid == &person.id && fid == &fact.id);
-            // A flagged ID is kept only if it is a valid UUID seen here first
-            // (the first occurrence of a duplicate pair keeps its ID).
-            let keeps_id = Uuid::parse_str(&fact.id).is_ok() && !seen.contains(&fact.id);
+            // A flagged ID is kept only if it is a valid hyphenated UUID seen
+            // here first (the first occurrence of a duplicate pair keeps its ID).
+            let keeps_id = is_valid_uuid(&fact.id) && !seen.contains(&fact.id);
             if flagged && !keeps_id {
                 fact.id = Uuid::new_v4().to_string();
             }
@@ -477,6 +526,12 @@ pub fn correct_uuids(mut chronicle: Chronicle, corrections: &[(String, String)])
     }
 
     chronicle
+}
+
+/// Check if a string is a valid standard hyphenated UUID (36 characters,
+/// matching `schema.json`'s pattern).
+fn is_valid_uuid(s: &str) -> bool {
+    s.len() == 36 && Uuid::parse_str(s).is_ok()
 }
 
 /// Check if an ID matches the schema pattern `^[a-z][a-z0-9_-]*$`
@@ -1011,5 +1066,43 @@ mod tests {
         assert!(Uuid::parse_str(&facts[0].id).is_ok());
         assert!(Uuid::parse_str(&facts[1].id).is_ok());
         assert_ne!(facts[0].id, facts[1].id, "each fact gets a distinct UUID");
+    }
+
+    #[test]
+    fn test_validate_empty_text_invalid_color_with_issues_and_non_hyphenated_uuid() {
+        let mut chronicle = Chronicle::new("1.0");
+        chronicle
+            .categories
+            .push(Category::new("family", "Family").with_color("4A90D9"));
+
+        let mut alice = Person::new("alice", "Alice");
+        alice.facts.push(
+            Fact::new(
+                "a1b2c3d4e5f67890abcdef1234567890", // unhyphenated 32-char UUID
+                "2020-01-01",
+                "family",
+                "   ", // empty text
+            )
+            .with_persons(vec![
+                "alice".to_string(),
+                "bob".to_string(),
+                "bob".to_string(),
+            ]),
+        );
+        chronicle.persons.push(alice);
+        chronicle.persons.push(Person::new("bob", "Bob"));
+
+        let result = validate_chronicle(&chronicle);
+        let types: Vec<IssueType> = result.warnings.iter().map(|i| i.issue_type).collect();
+        assert!(types.contains(&IssueType::InvalidColor));
+        assert!(types.contains(&IssueType::InvalidUuid));
+        assert!(types.contains(&IssueType::EmptyText));
+        assert!(types.contains(&IssueType::WithSelfReference));
+        assert!(types.contains(&IssueType::DuplicatePersonRef));
+
+        // correct_uuids rewrites the unhyphenated UUID into a hyphenated one
+        let fixed = correct_uuids(chronicle, &result.needs_correction);
+        assert_eq!(fixed.persons[0].facts[0].id.len(), 36);
+        assert!(Uuid::parse_str(&fixed.persons[0].facts[0].id).is_ok());
     }
 }

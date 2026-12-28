@@ -53,8 +53,25 @@ pub enum FactError {
     #[error("Invalid date format '{date}': {source}")]
     InvalidDate { date: String, source: DateError },
 
+    #[error("Implausible date '{date}': day {day} does not exist in {year}-{month:02}")]
+    ImplausibleDate {
+        date: String,
+        year: u16,
+        month: u8,
+        day: u8,
+    },
+
+    #[error("Fact text cannot be empty")]
+    EmptyText,
+
+    #[error("Country is required when setting a location")]
+    MissingCountry,
+
     #[error("Country cannot be empty")]
     EmptyCountry,
+
+    #[error("Both latitude and longitude must be specified together")]
+    IncompleteCoordinates,
 
     #[error(
         "Invalid GPS coordinates (lat: {lat}, lon: {lon}). Valid ranges: lat -90..90, lon -180..180"
@@ -82,6 +99,26 @@ fn category_ids(chronicle: &Chronicle) -> Vec<String> {
     chronicle.categories.iter().map(|c| c.id.clone()).collect()
 }
 
+/// Validate a date string for creating or editing a fact: must both parse and
+/// denote a real calendar day when day-precision is given.
+fn validate_date_input(date_str: &str) -> Result<(), FactError> {
+    let parsed = ChronicleDate::parse(date_str).map_err(|source| FactError::InvalidDate {
+        date: date_str.to_string(),
+        source,
+    })?;
+    if let (Some(year), Some(month), Some(day)) = (parsed.year, parsed.month, parsed.day)
+        && jiff::civil::Date::new(year as i16, month as i8, day as i8).is_err()
+    {
+        return Err(FactError::ImplausibleDate {
+            date: date_str.to_string(),
+            year,
+            month,
+            day,
+        });
+    }
+    Ok(())
+}
+
 /// Add a fact to a person's timeline.
 ///
 /// If `options.propagate` is true, the fact will also be added to all persons
@@ -106,12 +143,12 @@ pub fn add_fact(
         });
     }
 
-    // Validate date format
-    if let Err(source) = ChronicleDate::parse(&options.date) {
-        return Err(FactError::InvalidDate {
-            date: options.date.clone(),
-            source,
-        });
+    // Validate date format and calendar plausibility
+    validate_date_input(&options.date)?;
+
+    // Validate non-empty description
+    if options.text.trim().is_empty() {
+        return Err(FactError::EmptyText);
     }
 
     // Validate category exists
@@ -142,6 +179,10 @@ pub fn add_fact(
         // Silently drop duplicate entries, preserving order
         let mut seen = HashSet::new();
         with_ids.retain(|id| seen.insert(id.clone()));
+    }
+    // Normalize empty 'with' to None (consistent with edit_fact)
+    if options.with.as_ref().is_some_and(Vec::is_empty) {
+        options.with = None;
     }
 
     // Validate location if present
@@ -326,18 +367,35 @@ pub fn collect_timeline_facts<'a>(
 }
 
 /// Build a location from optional components.
+///
+/// Rejects partial/inconsistent inputs rather than dropping them silently:
+/// specifying `place`, `lat`, or `lon` without `country` returns
+/// [`FactError::MissingCountry`], specifying only one of `lat`/`lon` returns
+/// [`FactError::IncompleteCoordinates`], and an empty `country` returns
+/// [`FactError::EmptyCountry`].
 pub fn build_location(
     country: Option<String>,
     place: Option<String>,
     lat: Option<f64>,
     lon: Option<f64>,
 ) -> Result<Option<Location>, FactError> {
-    if let Some(country_name) = country {
-        let mut loc = Location::new(country_name);
-        if let Some(place_name) = place {
-            loc = loc.with_place(place_name);
+    let Some(country_name) = country else {
+        if place.is_some() || lat.is_some() || lon.is_some() {
+            return Err(FactError::MissingCountry);
         }
-        if let (Some(lat_val), Some(lon_val)) = (lat, lon) {
+        return Ok(None);
+    };
+
+    if country_name.trim().is_empty() {
+        return Err(FactError::EmptyCountry);
+    }
+
+    let mut loc = Location::new(country_name);
+    if let Some(place_name) = place {
+        loc = loc.with_place(place_name);
+    }
+    match (lat, lon) {
+        (Some(lat_val), Some(lon_val)) => {
             let coords = Coordinates::new(lat_val, lon_val);
             if !coords.is_valid() {
                 return Err(FactError::InvalidCoordinates {
@@ -347,10 +405,12 @@ pub fn build_location(
             }
             loc = loc.with_coordinates(coords);
         }
-        Ok(Some(loc))
-    } else {
-        Ok(None)
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(FactError::IncompleteCoordinates);
+        }
+        (None, None) => {}
     }
+    Ok(Some(loc))
 }
 
 /// Parse attachment URLs and build attachment objects.
@@ -402,8 +462,19 @@ pub enum WithUpdate {
 /// How to update the location field.
 #[derive(Debug, Clone)]
 pub enum LocationUpdate {
-    /// Set or replace the location
+    /// Set or replace the location wholesale
     Set(Location),
+    /// Partially update the existing location (unset fields keep current values).
+    ///
+    /// If the fact currently has no location, `country` must be `Some`.
+    /// If only one of `lat`/`lon` is provided and the fact has no existing
+    /// coordinates, returns [`FactError::IncompleteCoordinates`].
+    Patch {
+        country: Option<String>,
+        place: Option<String>,
+        lat: Option<f64>,
+        lon: Option<f64>,
+    },
     /// Remove the location entirely
     Clear,
 }
@@ -510,13 +581,15 @@ pub fn edit_fact(
         })?;
 
     // Validate new date if provided
-    if let Some(ref date) = options.date
-        && let Err(source) = ChronicleDate::parse(date)
+    if let Some(ref date) = options.date {
+        validate_date_input(date)?;
+    }
+
+    // Validate new text if provided
+    if let Some(ref text) = options.text
+        && text.trim().is_empty()
     {
-        return Err(FactError::InvalidDate {
-            date: date.clone(),
-            source,
-        });
+        return Err(FactError::EmptyText);
     }
 
     // Validate new category if provided
@@ -547,20 +620,65 @@ pub fn edit_fact(
         }
     }
 
-    // Validate location if provided
-    if let Some(LocationUpdate::Set(ref location)) = options.location {
-        if location.country.trim().is_empty() {
-            return Err(FactError::EmptyCountry);
+    // Resolve and validate location update before mutating the fact
+    let resolved_location: Option<Option<Location>> = match options.location {
+        Some(LocationUpdate::Set(location)) => {
+            if location.country.trim().is_empty() {
+                return Err(FactError::EmptyCountry);
+            }
+            if let Some(ref coords) = location.coordinates
+                && !coords.is_valid()
+            {
+                return Err(FactError::InvalidCoordinates {
+                    lat: coords.lat,
+                    lon: coords.lon,
+                });
+            }
+            Some(Some(location))
         }
-        if let Some(ref coords) = location.coordinates
-            && !coords.is_valid()
-        {
-            return Err(FactError::InvalidCoordinates {
-                lat: coords.lat,
-                lon: coords.lon,
-            });
+        Some(LocationUpdate::Patch {
+            country,
+            place,
+            lat,
+            lon,
+        }) => {
+            let existing = chronicle.persons[person_idx].facts[fact_idx]
+                .location
+                .as_ref();
+            let base_country = country
+                .or_else(|| existing.map(|l| l.country.clone()))
+                .ok_or(FactError::MissingCountry)?;
+            if base_country.trim().is_empty() {
+                return Err(FactError::EmptyCountry);
+            }
+            let mut loc = Location::new(base_country);
+            if let Some(p) = place.or_else(|| existing.and_then(|l| l.place.clone())) {
+                loc = loc.with_place(p);
+            }
+            let existing_coords = existing.and_then(|l| l.coordinates.as_ref());
+            if lat.is_some() || lon.is_some() {
+                let lat_val = lat
+                    .or_else(|| existing_coords.map(|c| c.lat))
+                    .ok_or(FactError::IncompleteCoordinates)?;
+                let lon_val = lon
+                    .or_else(|| existing_coords.map(|c| c.lon))
+                    .ok_or(FactError::IncompleteCoordinates)?;
+                let coords = Coordinates::new(lat_val, lon_val);
+                if !coords.is_valid() {
+                    return Err(FactError::InvalidCoordinates {
+                        lat: coords.lat,
+                        lon: coords.lon,
+                    });
+                }
+                loc = loc.with_coordinates(coords);
+            } else if let Some(coords) = existing_coords {
+                loc = loc.with_coordinates(coords.clone());
+            }
+            Some(Some(loc))
         }
-    }
+        Some(LocationUpdate::Clear) => Some(None),
+        None => None,
+    };
 
     // Validate attachments if adding
     if let Some(AttachmentUpdate::Add(ref attachments)) = options.attachments {
@@ -614,14 +732,8 @@ pub fn edit_fact(
         None => {}
     }
 
-    match options.location {
-        Some(LocationUpdate::Set(location)) => {
-            fact.location = Some(location);
-        }
-        Some(LocationUpdate::Clear) => {
-            fact.location = None;
-        }
-        None => {}
+    if let Some(location) = resolved_location {
+        fact.location = location;
     }
 
     match options.attachments {
@@ -1212,5 +1324,181 @@ mod tests {
 
         let fact = &chronicle.find_person("alice").unwrap().facts[0];
         assert_eq!(fact.attachments.len(), 0);
+    }
+
+    #[test]
+    fn test_add_and_edit_fact_reject_empty_text_and_implausible_date() {
+        let mut chronicle = create_test_chronicle();
+
+        let empty_text = add_fact(
+            &mut chronicle,
+            "alice",
+            AddFactOptions {
+                date: "2021-06-15".to_string(),
+                category: "family".to_string(),
+                text: "   ".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(empty_text, Err(FactError::EmptyText)));
+
+        let bad_day = add_fact(
+            &mut chronicle,
+            "alice",
+            AddFactOptions {
+                date: "2023-02-31".to_string(),
+                category: "family".to_string(),
+                text: "Impossible day".to_string(),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(bad_day, Err(FactError::ImplausibleDate { .. })));
+
+        let edit_empty = edit_fact(
+            &mut chronicle,
+            "uuid-1",
+            EditFactOptions {
+                text: Some("".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(edit_empty, Err(FactError::EmptyText)));
+
+        let edit_bad_day = edit_fact(
+            &mut chronicle,
+            "uuid-1",
+            EditFactOptions {
+                date: Some("2023-04-31".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            edit_bad_day,
+            Err(FactError::ImplausibleDate { .. })
+        ));
+    }
+
+    #[test]
+    fn test_add_fact_normalizes_empty_with_to_none() {
+        let mut chronicle = create_test_chronicle();
+
+        add_fact(
+            &mut chronicle,
+            "alice",
+            AddFactOptions {
+                date: "2021".to_string(),
+                category: "family".to_string(),
+                text: "Solo event".to_string(),
+                with: Some(vec![]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let added = chronicle
+            .find_person("alice")
+            .unwrap()
+            .facts
+            .last()
+            .unwrap();
+        assert!(added.with.is_none());
+    }
+
+    #[test]
+    fn test_build_location_rejects_partial_or_empty_inputs() {
+        assert!(matches!(
+            build_location(None, Some("Paris".to_string()), None, None),
+            Err(FactError::MissingCountry)
+        ));
+        assert!(matches!(
+            build_location(Some("   ".to_string()), None, None, None),
+            Err(FactError::EmptyCountry)
+        ));
+        assert!(matches!(
+            build_location(Some("France".to_string()), None, Some(48.8), None),
+            Err(FactError::IncompleteCoordinates)
+        ));
+        assert!(matches!(
+            build_location(Some("France".to_string()), None, None, Some(2.3)),
+            Err(FactError::IncompleteCoordinates)
+        ));
+    }
+
+    #[test]
+    fn test_edit_fact_location_patch_preserves_existing_and_reports_not_found_first() {
+        let mut chronicle = create_test_chronicle();
+
+        // Missing UUID must report FactNotFound, not MissingCountry
+        let missing = edit_fact(
+            &mut chronicle,
+            "does-not-exist",
+            EditFactOptions {
+                location: Some(LocationUpdate::Patch {
+                    country: None,
+                    place: Some("Lyon".to_string()),
+                    lat: None,
+                    lon: None,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(missing, Err(FactError::FactNotFound { .. })));
+
+        // Patching a fact with no location requires country
+        let no_country = edit_fact(
+            &mut chronicle,
+            "uuid-1",
+            EditFactOptions {
+                location: Some(LocationUpdate::Patch {
+                    country: None,
+                    place: Some("Lyon".to_string()),
+                    lat: None,
+                    lon: None,
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(no_country, Err(FactError::MissingCountry)));
+
+        // Set initial location with coords, then patch only place and only lat
+        edit_fact(
+            &mut chronicle,
+            "uuid-1",
+            EditFactOptions {
+                location: Some(LocationUpdate::Patch {
+                    country: Some("France".to_string()),
+                    place: Some("Paris".to_string()),
+                    lat: Some(48.8566),
+                    lon: Some(2.3522),
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        edit_fact(
+            &mut chronicle,
+            "uuid-1",
+            EditFactOptions {
+                location: Some(LocationUpdate::Patch {
+                    country: None,
+                    place: Some("Versailles".to_string()),
+                    lat: Some(48.8049),
+                    lon: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let loc = chronicle.find_person("alice").unwrap().facts[0]
+            .location
+            .as_ref()
+            .unwrap();
+        assert_eq!(loc.country, "France");
+        assert_eq!(loc.place.as_deref(), Some("Versailles"));
+        let coords = loc.coordinates.as_ref().unwrap();
+        assert!((coords.lat - 48.8049).abs() < 1e-6);
+        assert!((coords.lon - 2.3522).abs() < 1e-6);
     }
 }

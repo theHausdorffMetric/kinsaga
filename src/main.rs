@@ -1399,58 +1399,18 @@ fn cmd_edit_fact(
     clear_attachments: bool,
     dry_run: bool,
 ) -> Result<()> {
-    use kinsaga::{Coordinates, Location};
-
     let mut chronicle = load(file).context("Failed to load chronicle")?;
 
-    // Build location update
+    // Build location update (partial merging lives in facts::edit_fact)
     let location_update = if clear_location {
         Some(LocationUpdate::Clear)
     } else if country.is_some() || place.is_some() || lat.is_some() || lon.is_some() {
-        // Build a new location from provided fields
-        // If we're updating, we need to get current location first for partial updates
-        let fact_location = chronicle
-            .persons
-            .iter()
-            .flat_map(|p| p.facts.iter())
-            .find(|f| f.id == uuid)
-            .and_then(|f| f.location.as_ref());
-
-        let base_country = country
-            .or_else(|| fact_location.map(|l| l.country.clone()))
-            .ok_or_else(|| anyhow::anyhow!("--country is required when setting location"))?;
-
-        let mut loc = Location::new(base_country);
-
-        // Use new place if provided, otherwise keep existing
-        if let Some(p) = place {
-            loc = loc.with_place(p);
-        } else if let Some(existing) = fact_location.and_then(|l| l.place.clone()) {
-            loc = loc.with_place(existing);
-        }
-
-        // Handle coordinates
-        if lat.is_some() || lon.is_some() {
-            let lat_val = lat
-                .or_else(|| {
-                    fact_location
-                        .and_then(|l| l.coordinates.as_ref())
-                        .map(|c| c.lat)
-                })
-                .ok_or_else(|| anyhow::anyhow!("--lat is required with --lon"))?;
-            let lon_val = lon
-                .or_else(|| {
-                    fact_location
-                        .and_then(|l| l.coordinates.as_ref())
-                        .map(|c| c.lon)
-                })
-                .ok_or_else(|| anyhow::anyhow!("--lon is required with --lat"))?;
-            loc = loc.with_coordinates(Coordinates::new(lat_val, lon_val));
-        } else if let Some(existing_coords) = fact_location.and_then(|l| l.coordinates.clone()) {
-            loc = loc.with_coordinates(existing_coords);
-        }
-
-        Some(LocationUpdate::Set(loc))
+        Some(LocationUpdate::Patch {
+            country,
+            place,
+            lat,
+            lon,
+        })
     } else {
         None
     };
